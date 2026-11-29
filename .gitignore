@@ -151,6 +151,7 @@ classification/dataset_scripts
 classification/slurm_scripts
 enhanced_process_pipeline.html
 thesis_presentation.html
+baseline_process_pipeline.html
 .agents/
 # Ignore large data files
 data.zip
@@ -179,3 +180,17 @@ thesis_extracted.txt
 # System files that may appear on Windows drives
 Thumbs.db
 desktop.ini
+
+# COARE SLURM Jobs, Generators & Experiment Scripts
+*.slurm
+classification/slurm_*/
+classification/slurm_scripts/
+classification/scripts/experiments/
+classification/make_eval_*.py
+classification/make_slurm_*.py
+classification/run_all_benchmarks.py
+classification/*_coare.py
+classification/*_run[0-9]*.py
+classification/*_proper.py
+classification/train_autoatt_video.py
+

@@ -47,7 +47,7 @@ def parse_args():
     p.add_argument('--batch_size', type=int, default=4)
     p.add_argument('--num_workers', type=int, default=4)
     p.add_argument('--dropout', type=float, default=0.5)
-    p.add_argument('--no_youden', action='store_true', help='Disable Youden J statistic and lock threshold to 0.5')
+    p.add_argument('--use_youden', action='store_true', help='Enable Youden J threshold search (default: locked to canonical 0.50)')
     p.add_argument('--output_dir', type=str, default=None, help='Override the default eval output directory')
     p.add_argument('--include_file', type=str, default=None,
                    help='Path to a .txt file listing specific clip folder paths to INCLUDE (one per line). '
@@ -130,11 +130,11 @@ def main():
         print("\nNo GPU — using CPU (evaluation will be slower)")
 
     # Output directory
+    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
     if args.output_dir:
         eval_dir = args.output_dir
     else:
         weights_dir = os.path.dirname(os.path.abspath(args.weights))
-        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
         eval_dir = os.path.join(weights_dir, f'eval_{ts}')
         
     os.makedirs(eval_dir, exist_ok=True)
@@ -195,14 +195,14 @@ def main():
     labels_all, probs_all = run_inference(model, test_loader, device)
 
     # Compute metrics
-    if args.no_youden:
-        optimal_threshold = 0.5
-        print("\n  [Threshold] Youden's J optimization DISABLED. Locked to 0.5000.")
-    else:
+    if args.use_youden:
         fpr, tpr, thresholds = roc_curve(labels_all, probs_all)
         optimal_idx = np.argmax(tpr - fpr)
         optimal_threshold = thresholds[optimal_idx]
         print(f"\n  [Threshold] Youden's J optimization ENABLED. Found: {optimal_threshold:.4f}")
+    else:
+        optimal_threshold = 0.5
+        print("\n  [Threshold] Standard canonical threshold LOCKED to 0.5000 (Jain et al. protocol).")
 
     # Re-calculate predictions using the threshold
     optimized_preds = (np.array(probs_all) >= optimal_threshold).astype(int)
@@ -220,7 +220,7 @@ def main():
     print(f"\n{'=' * 50}")
     print(f"TEST SET RESULTS — {args.architecture.upper()} VIDEO MODEL")
     print(f"{'=' * 50}")
-    threshold_str = " (Fixed)" if args.no_youden else " (via Youden's J)"
+    threshold_str = " (via Youden's J)" if args.use_youden else " (Canonical Fixed)"
     print(f"  Threshold : {optimal_threshold:.4f}{threshold_str}")
     print(f"  Accuracy  : {acc:.4f}  ({acc*100:.2f}%)")
     print(f"  Precision : {prec:.4f}")
@@ -232,13 +232,17 @@ def main():
     print(f"    FN={cm[1,0]:,}  TN={cm[0,0]:,}")
     print(f"{'=' * 50}\n")
 
+    # Save raw predictions for post-processing and threshold sweeps
+    np.save(os.path.join(eval_dir, 'probs.npy'), np.array(probs_all))
+    np.save(os.path.join(eval_dir, 'labels.npy'), np.array(labels_all))
+
     # Save metrics to JSON
     metrics = {
         'architecture': args.architecture,
         'weights': args.weights,
         'test_dirs': args.test_dirs,
         'test_samples': len(test_ds),
-        'youden_enabled': not args.no_youden,
+        'youden_enabled': bool(args.use_youden),
         'optimal_threshold': round(float(optimal_threshold), 4),
         'accuracy': round(acc, 6),
         'precision': round(prec, 6),

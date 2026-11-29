@@ -1,5 +1,4 @@
-"""
-Baseline Replication -- EfficientNetAutoAttB4 (End-to-End Training)
+"""Baseline Replication -- EfficientNetAutoAttB4 (End-to-End Training)
 
 Replicates the architecture from:
   Jain et al. (2024). "Securing Visual Integrity: An Efficient NetB4-Based Solution
@@ -12,22 +11,21 @@ Architecture:
       Conv2d(56,56,k=1) -> Sigmoid -> element-wise multiply back into feature map
   - Global Average Pooling -> Dropout -> FC(1792,2)
 
-Usage on COARE:
+Usage:
   python train_autoatt_baseline.py \
-      --data_dirs /scratch1/nathaniel.merka/datasets/extracted/videos-zip/dfdc_part00_faces \
-                  /scratch1/nathaniel.merka/datasets/extracted/videos-zip/celebdf_v1_faces \
-      --output_dir /scratch1/nathaniel.merka/datasets/output_autoatt_baseline \
+      --data_dirs /content/FaceForensics++_C23_frames \
+      --output_dir /content/drive/MyDrive/thesis/output_autoatt_ff \
       --epochs 15 --batch_size 32 --lr 0.001
 """
-import os, sys, json, argparse, glob
+import os, sys, json, argparse, glob, random
 from datetime import datetime
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, random_split, WeightedRandomSampler
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from torch.cuda.amp import GradScaler, autocast
 import numpy as np
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score, confusion_matrix
 from tqdm import tqdm
 from torchvision import transforms
 from PIL import Image
@@ -127,28 +125,58 @@ class EfficientNetAutoAttB4(nn.Module):
 
 
 # ==============================================================================
-# Dataset -- loads pre-extracted face crops from real/ and fake/ subdirectories
+# Dataset and Video-Level Splitting (Zero Data Leakage)
 # ==============================================================================
-class FaceDataset(torch.utils.data.Dataset):
-    EXT = ('.jpg', '.jpeg', '.png', '.webp')
+def build_dataset_splits(data_dirs, val_split=0.15, seed=42):
+    """
+    Groups face frames by video folder so all frames of a video stay strictly
+    in either train or val. Prevents frame-level data leakage.
+    """
+    valid_exts = ('.jpg', '.jpeg', '.png', '.webp')
+    video_groups = []
 
-    def __init__(self, data_dirs, transform=None):
+    for d in data_dirs:
+        for folder_name, label in [('real', 0), ('fake', 1)]:
+            folder_path = os.path.join(d, folder_name)
+            if not os.path.isdir(folder_path):
+                print("  [WARN] Missing: {}".format(folder_path))
+                continue
+            for root, dirs, files in os.walk(folder_path):
+                img_files = [os.path.join(root, f) for f in files if f.lower().endswith(valid_exts)]
+                if img_files:
+                    if root == folder_path:
+                        # Loose images in top-level directory: treat each as an individual sample
+                        for f in img_files:
+                            video_groups.append((f, label, [f]))
+                    else:
+                        # Video folder containing extracted frames: group together
+                        video_groups.append((root, label, img_files))
+
+    if not video_groups:
+        raise RuntimeError("No images found in data_dirs: {}".format(data_dirs))
+
+    random.seed(seed)
+    real_vids = [g for g in video_groups if g[1] == 0]
+    fake_vids = [g for g in video_groups if g[1] == 1]
+    random.shuffle(real_vids)
+    random.shuffle(fake_vids)
+
+    n_val_real = max(1, int(len(real_vids) * val_split)) if real_vids else 0
+    n_val_fake = max(1, int(len(fake_vids) * val_split)) if fake_vids else 0
+
+    val_groups   = real_vids[:n_val_real] + fake_vids[:n_val_fake]
+    train_groups = real_vids[n_val_real:] + fake_vids[n_val_fake:]
+
+    train_samples = [(f, lbl) for _, lbl, f_list in train_groups for f in f_list]
+    val_samples   = [(f, lbl) for _, lbl, f_list in val_groups   for f in f_list]
+
+    return train_samples, val_samples
+
+
+class FaceDataset(torch.utils.data.Dataset):
+    def __init__(self, samples, transform=None):
+        self.samples   = samples
         self.transform = transform
-        self.samples   = []
-        for d in data_dirs:
-            for folder, label in [(os.path.join(d, 'real'), 0),
-                                   (os.path.join(d, 'fake'), 1)]:
-                if not os.path.isdir(folder):
-                    print("  [WARN] Missing: {}".format(folder))
-                    continue
-                for root, _, files in os.walk(folder):
-                    for f in files:
-                        if f.lower().endswith(self.EXT):
-                            self.samples.append((os.path.join(root, f), label))
-        n_real = sum(1 for _, l in self.samples if l == 0)
-        n_fake = sum(1 for _, l in self.samples if l == 1)
-        print("  [Dataset] {:,} samples -- real:{:,} fake:{:,}".format(
-            len(self.samples), n_real, n_fake))
 
     def __len__(self):
         return len(self.samples)
@@ -220,7 +248,6 @@ def train_one_epoch(model, loader, criterion, optimizer,
             optimizer.zero_grad()
 
         running_loss += loss.item() * accum_steps * imgs.size(0)
-        # Reuse logits from the SAME forward pass -- no second call to model()
         preds = torch.argmax(logits.detach(), dim=1)
         all_preds.extend(preds.cpu().numpy())
         all_labels.extend(labels.cpu().numpy())
@@ -254,13 +281,24 @@ def validate(model, loader, criterion, use_amp, device):
         all_labels.extend(labels.cpu().numpy())
 
     n_classes = len(set(all_labels))
+    acc  = accuracy_score(all_labels, all_preds)
+    prec = precision_score(all_labels, all_preds, zero_division=0)
+    rec  = recall_score(all_labels, all_preds, zero_division=0)
+    f1   = f1_score(all_labels, all_preds, zero_division=0)
+    auc  = roc_auc_score(all_labels, all_probs) if n_classes > 1 else 0.5
+    cm   = confusion_matrix(all_labels, all_preds, labels=[0, 1])
+    tn, fp, fn, tp = cm.ravel() if cm.size == 4 else (0, 0, 0, 0)
     return {
         'loss': running_loss / len(loader.dataset),
-        'acc':  accuracy_score(all_labels, all_preds),
-        'prec': precision_score(all_labels, all_preds, zero_division=0),
-        'rec':  recall_score(all_labels, all_preds, zero_division=0),
-        'f1':   f1_score(all_labels, all_preds, zero_division=0),
-        'auc':  roc_auc_score(all_labels, all_probs) if n_classes > 1 else 0.5,
+        'acc':  acc,
+        'prec': prec,
+        'rec':  rec,
+        'f1':   f1,
+        'auc':  auc,
+        'tn':   int(tn),
+        'fp':   int(fp),
+        'fn':   int(fn),
+        'tp':   int(tp),
     }
 
 
@@ -312,43 +350,35 @@ def main():
     # Transforms
     train_tf, val_tf = get_transforms(args.img_size)
 
-    # Datasets
-    log_info("Loading face crops from {} director(ies)...".format(len(args.data_dirs)))
-    full_ds  = FaceDataset(args.data_dirs, transform=train_tf)
-    val_full = FaceDataset(args.data_dirs, transform=val_tf)
+    # Datasets (split at video-level to prevent leakage)
+    log_info("Discovering face crops and splitting by video from {} director(ies)...".format(len(args.data_dirs)))
+    train_samples, val_samples = build_dataset_splits(
+        args.data_dirs, val_split=args.val_split, seed=42)
 
-    if len(full_ds) == 0:
-        raise RuntimeError(
-            "No images found! Check --data_dirs and ensure real/ and fake/ subdirs exist.")
+    train_ds = FaceDataset(train_samples, transform=train_tf)
+    val_ds   = FaceDataset(val_samples,   transform=val_tf)
 
-    val_size   = int(len(full_ds) * args.val_split)
-    train_size = len(full_ds) - val_size
-
-    g1 = torch.Generator().manual_seed(42)
-    g2 = torch.Generator().manual_seed(42)
-    train_sub, _  = random_split(full_ds,  [train_size, val_size], generator=g1)
-    _, val_sub    = random_split(val_full, [train_size, val_size], generator=g2)
-
-    # Class-balanced weights
-    labels_tr = [full_ds.samples[i][1] for i in train_sub.indices]
+    # Class-balanced sampling
+    labels_tr = [s[1] for s in train_samples]
     n_r = labels_tr.count(0)
     n_f = labels_tr.count(1)
     tot = n_r + n_f
     w_r = tot / (2.0 * n_r) if n_r > 0 else 1.0
     w_f = tot / (2.0 * n_f) if n_f > 0 else 1.0
-    class_w = torch.tensor([w_r, w_f], dtype=torch.float32).to(device)
-    log_info("Class weights -- Real:{:.3f} Fake:{:.3f} | Train:{:,} Val:{:,}".format(
-        w_r, w_f, train_size, val_size))
+    log_info("Train set: {:,} frames (Real:{:,}, Fake:{:,})".format(len(train_samples), n_r, n_f))
+    log_info("Val set:   {:,} frames (Real:{:,}, Fake:{:,})".format(
+        len(val_samples), sum(1 for s in val_samples if s[1]==0), sum(1 for s in val_samples if s[1]==1)))
+    log_info("Sampler weights -- Real:{:.3f} Fake:{:.3f}".format(w_r, w_f))
 
     sample_w = torch.tensor([w_r if l == 0 else w_f for l in labels_tr])
     sampler  = WeightedRandomSampler(sample_w, num_samples=len(sample_w),
                                      replacement=True)
 
     train_loader = DataLoader(
-        train_sub, batch_size=args.batch_size, sampler=sampler,
+        train_ds, batch_size=args.batch_size, sampler=sampler,
         num_workers=args.num_workers, pin_memory=True)
     val_loader = DataLoader(
-        val_sub, batch_size=args.batch_size, shuffle=False,
+        val_ds, batch_size=args.batch_size, shuffle=False,
         num_workers=args.num_workers, pin_memory=True)
 
     # Model
@@ -366,7 +396,8 @@ def main():
         assert out.shape == (2, 2), "Expected (2,2) output, got {}".format(out.shape)
 
     # Loss, optimizer, scheduler
-    criterion = nn.CrossEntropyLoss(weight=class_w)
+    # Unweighted CrossEntropyLoss: WeightedRandomSampler already provides 50:50 balanced batches
+    criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(model.parameters(), lr=args.lr,
                            weight_decay=args.weight_decay)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(
@@ -406,10 +437,12 @@ def main():
 
         log_info(
             "Epoch [{:02d}/{}] Train Loss:{:.4f} Acc:{:.1f}% | "
-            "Val Loss:{:.4f} Acc:{:.1f}% F1:{:.4f} AUC:{:.4f}".format(
+            "Val Loss:{:.4f} Acc:{:.2f}% Prec:{:.4f} Rec:{:.4f} F1:{:.4f} AUC:{:.4f}".format(
                 epoch, args.epochs,
                 tr_loss, tr_acc * 100,
-                val['loss'], val['acc'] * 100, val['f1'], val['auc']))
+                val['loss'], val['acc'] * 100, val['prec'], val['rec'], val['f1'], val['auc']))
+        log_info("  Val Confusion: TN={:,} FP={:,} | FN={:,} TP={:,}".format(
+            val['tn'], val['fp'], val['fn'], val['tp']))
 
         if val['auc'] > best_auc:
             best_auc   = val['auc']
